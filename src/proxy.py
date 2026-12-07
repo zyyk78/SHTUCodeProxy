@@ -95,6 +95,7 @@ from transformer import (
     responses_tools_to_chat_tools, responses_namespace_flat_name,
     responses_output_tool_calls, responses_output_has_content,
     responses_tool_choice_to_chat, enable_chat_stream_usage,
+    codex_chat_tool_call_item,
     responses_usage_from_chat_usage,
     # Truncation
     _truncate_visible_text,
@@ -1168,12 +1169,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
                                 _emit("response.output_text.done", {"item_id": item.get("id"), "output_index": output_index, "content_index": content_index, "text": part.get("text", "")})
                             _emit("response.content_part.done", {"item_id": item.get("id"), "output_index": output_index, "content_index": content_index, "part": part})
                         _emit("response.output_item.done", {"output_index": output_index, "item": item})
-                    elif item.get("type") in ("function_call", "custom_tool_call"):
+                    elif item.get("type") in ("function_call", "custom_tool_call", "tool_search_call"):
                         _emit("response.output_item.added", {"output_index": output_index, "item": dict(item, status="in_progress")})
                         if item.get("type") == "custom_tool_call":
                             _emit("response.custom_tool_call_input.delta", {"item_id": item.get("id"), "output_index": output_index, "delta": item.get("input", "")})
                             _emit("response.custom_tool_call_input.done", {"item_id": item.get("id"), "output_index": output_index, "input": item.get("input", "")})
-                        else:
+                        elif item.get("type") == "function_call":
                             _emit("response.function_call_arguments.delta", {"item_id": item.get("id"), "output_index": output_index, "delta": item.get("arguments", "{}")})
                             _emit("response.function_call_arguments.done", {"item_id": item.get("id"), "output_index": output_index, "arguments": item.get("arguments", "{}")})
                         _emit("response.output_item.done", {"output_index": output_index, "item": item})
@@ -1298,12 +1299,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
                                 emit("response.output_text.done", {"item_id": item.get("id"), "output_index": output_index, "content_index": content_index, "text": part.get("text", "")})
                             emit("response.content_part.done", {"item_id": item.get("id"), "output_index": output_index, "content_index": content_index, "part": part})
                         emit("response.output_item.done", {"output_index": output_index, "item": item})
-                    elif item.get("type") in ("function_call", "custom_tool_call"):
+                    elif item.get("type") in ("function_call", "custom_tool_call", "tool_search_call"):
                         emit("response.output_item.added", {"output_index": output_index, "item": dict(item, status="in_progress")})
                         if item.get("type") == "custom_tool_call":
                             emit("response.custom_tool_call_input.delta", {"item_id": item.get("id"), "output_index": output_index, "delta": item.get("input", "")})
                             emit("response.custom_tool_call_input.done", {"item_id": item.get("id"), "output_index": output_index, "input": item.get("input", "")})
-                        else:
+                        elif item.get("type") == "function_call":
                             emit("response.function_call_arguments.delta", {"item_id": item.get("id"), "output_index": output_index, "delta": item.get("arguments", "{}")})
                             emit("response.function_call_arguments.done", {"item_id": item.get("id"), "output_index": output_index, "arguments": item.get("arguments", "{}")})
                         emit("response.output_item.done", {"output_index": output_index, "item": item})
@@ -1598,7 +1599,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # WHY: Filter out empty padding entries from merge_tool_call() (Bug #1).
         valid_tool_calls = [tc for tc in tool_calls if tc.get("name") and tc.get("id")]
         for offset, tool_call in enumerate(valid_tool_calls):
-            item = codex_function_call_item(tool_call, offset)
+            item = codex_chat_tool_call_item(tool_call, offset)
             output_index = len(output)
             emit("response.output_item.added", {"output_index": output_index, "item": dict(item, status="in_progress")})
             # WHY: custom/freeform tools (apply_patch 等) come back as
@@ -1608,7 +1609,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             if item.get("type") == "custom_tool_call":
                 emit("response.custom_tool_call_input.delta", {"item_id": item["id"], "output_index": output_index, "delta": item.get("input", "")})
                 emit("response.custom_tool_call_input.done", {"item_id": item["id"], "output_index": output_index, "input": item.get("input", "")})
-            else:
+            elif item.get("type") == "function_call":
                 emit("response.function_call_arguments.delta", {"item_id": item["id"], "output_index": output_index, "delta": item.get("arguments", "{}")})
                 emit("response.function_call_arguments.done", {"item_id": item["id"], "output_index": output_index, "arguments": item.get("arguments", "{}")})
             emit("response.output_item.done", {"output_index": output_index, "item": item})
@@ -1797,7 +1798,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         elif output_text:
             output.append({"id": response_output_item_id(), "type": "message", "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": output_text}]})
         for offset, tool_call in enumerate(tool_calls):
-            output.append(codex_function_call_item(tool_call, offset))
+            output.append(codex_chat_tool_call_item(tool_call, offset))
         # DISABLED: redacted_thinking causes garbled output; reasoning now in code block
         # if thinking_requested(body):
         #     output = inject_redacted_thinking_to_responses_output(output)

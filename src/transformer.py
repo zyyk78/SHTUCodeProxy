@@ -1035,16 +1035,30 @@ else:
     UNSUPPORTED_TOOL_TYPES = _DEFAULT_UNSUPPORTED_TOOL_TYPES
 
 
+def _is_client_executed_tool_search(tool: Any) -> bool:
+    """Codex/Responses 的 client tool_search 由客户端本地执行, 不是上游内建工具。"""
+    return (
+        isinstance(tool, dict)
+        and tool.get("type") == "tool_search"
+        and tool.get("execution") == "client"
+    )
+
+
+def _is_unsupported_tool(tool: Any) -> bool:
+    if not isinstance(tool, dict) or _is_client_executed_tool_search(tool):
+        return False
+    tool_type = tool.get("type")
+    return isinstance(tool_type, str) and tool_type in UNSUPPORTED_TOOL_TYPES
+
+
 def find_unsupported_tools(tools: Any) -> List[str]:
     """列出请求里上游不支持的内置工具类型 (去重, 保持首次出现顺序)。"""
     found: List[str] = []
     if not isinstance(tools, list):
         return found
     for tool in tools:
-        if not isinstance(tool, dict):
-            continue
-        tool_type = tool.get("type")
-        if isinstance(tool_type, str) and tool_type in UNSUPPORTED_TOOL_TYPES:
+        if _is_unsupported_tool(tool):
+            tool_type = tool["type"]
             if tool_type not in found:
                 found.append(tool_type)
     return found
@@ -1068,7 +1082,7 @@ def _strip_unsupported_tools(value: Any) -> Any:
         if "tools" in result and isinstance(result["tools"], list):
             filtered = []
             for tool in result["tools"]:
-                if isinstance(tool, dict) and tool.get("type") in UNSUPPORTED_TOOL_TYPES:
+                if _is_unsupported_tool(tool):
                     log(f"stripped unsupported tool type={tool.get('type')} name={tool.get('name', '')}")
                     continue
                 filtered.append(tool)
@@ -1793,15 +1807,41 @@ def responses_content_to_chat_content(content: Any) -> Any:
 def responses_tool_to_chat_tool(tool: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """单个 Responses 工具 -> chat function 工具；无法无损转换时返回 None。
 
-    WHY 只处理 function / custom 两类：
+    WHY 处理 function / custom / client tool_search：
     - "function": 上游原生支持, 原样透传
     - "custom" (apply_patch 等 freeform 工具): chat 上游没有 freeform,
       降级成"单个 input 字符串参数"的 function
+    - "tool_search" (execution=client): 模型只负责发起搜索, Codex 本地执行
     namespace 工具必须由 responses_tools_to_chat_tools() 展开后再进来。
     """
     if not isinstance(tool, dict):
         return None
     tool_type = tool.get("type")
+    if _is_client_executed_tool_search(tool):
+        return {
+            "type": "function",
+            "function": {
+                "name": "tool_search",
+                "description": tool.get("description") or (
+                    "Search deferred tool metadata and expose matching tools for the next model call."
+                ),
+                "parameters": tool.get("parameters") or {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Search query for deferred tools.",
+                        },
+                        "limit": {
+                            "type": "number",
+                            "description": "Maximum number of tools to return.",
+                        },
+                    },
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+            },
+        }
     if tool_type == "function":
         if isinstance(tool.get("function"), dict):
             function = dict(tool["function"])
@@ -1820,6 +1860,10 @@ def responses_tool_to_chat_tool(tool: Dict[str, Any]) -> Optional[Dict[str, Any]
     if tool_type in ("custom", "freeform"):
         name = tool.get("name") or "tool"
         description = str(tool.get("description") or "")
+        tool_format = tool.get("format") if isinstance(tool.get("format"), dict) else {}
+        syntax = tool_format.get("syntax") or tool_format.get("definition")
+        if isinstance(syntax, str) and syntax.strip():
+            description = f"{description}\n\nRequired raw input format:\n{syntax.strip()}".strip()
         function = {
             "name": name,
             "description": f"{description}\n\nPut the raw tool input (patch text, grammar output, ...) in the `input` field.".strip(),
@@ -1966,13 +2010,16 @@ def responses_output_tool_calls(output: Any) -> List[Dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         item_type = item.get("type")
-        if item_type not in ("function_call", "custom_tool_call"):
+        if item_type not in ("function_call", "custom_tool_call", "tool_search_call"):
             continue
-        name = str(item.get("name") or "").strip()
+        name = "tool_search" if item_type == "tool_search_call" else str(item.get("name") or "").strip()
         if not name:
             continue
         flat_name = responses_namespace_flat_name(item.get("namespace"), name)
-        if item_type == "custom_tool_call":
+        if item_type == "tool_search_call":
+            raw = item.get("arguments")
+            arguments = raw if isinstance(raw, str) else json_dumps_compact(raw or {})
+        elif item_type == "custom_tool_call":
             arguments = json_dumps_compact({"input": item.get("input") or ""})
         else:
             raw = item.get("arguments")
@@ -1998,7 +2045,7 @@ def responses_output_has_content(output: Any) -> bool:
     for item in output:
         if not isinstance(item, dict):
             continue
-        if item.get("type") in ("message", "function_call", "custom_tool_call"):
+        if item.get("type") in ("message", "function_call", "custom_tool_call", "tool_search_call"):
             if item.get("type") != "message":
                 return True
             for part in (item.get("content") or []):
@@ -2041,7 +2088,19 @@ def _namespace_member_to_chat_tool(namespace: Dict[str, Any], member: Dict[str, 
     return responses_tool_to_chat_tool(source)
 
 
-def responses_tools_to_chat_tools(tools: Any) -> List[Dict[str, Any]]:
+def _tool_is_deferred(tool: Any) -> bool:
+    if not isinstance(tool, dict):
+        return False
+    if tool.get("defer_loading") is True:
+        return True
+    function = tool.get("function")
+    return isinstance(function, dict) and function.get("defer_loading") is True
+
+
+def responses_tools_to_chat_tools(
+    tools: Any,
+    include_deferred: bool = True,
+) -> List[Dict[str, Any]]:
     """Responses tools 数组 -> chat function tools 数组（展开 namespace）。
 
     WHY: codex-rs (rust-v0.159) 把 MCP 工具和 multi-agent 工具序列化成
@@ -2070,6 +2129,8 @@ def responses_tools_to_chat_tools(tools: Any) -> List[Dict[str, Any]]:
                 dropped.append(f"{tool.get('name') or '<unnamed-namespace>'}(empty)")
                 continue
             for member in members:
+                if not include_deferred and _tool_is_deferred(member):
+                    continue
                 chat_tool = _namespace_member_to_chat_tool(tool, member) if isinstance(member, dict) else None
                 if not chat_tool:
                     dropped.append(f"{tool.get('name') or '<unnamed-namespace>'}.{responses_namespace_flat_name(None, (member or {}).get('name')) if isinstance(member, dict) else '?'}")
@@ -2080,6 +2141,8 @@ def responses_tools_to_chat_tools(tools: Any) -> List[Dict[str, Any]]:
                     continue
                 seen_names.add(name)
                 converted.append(chat_tool)
+            continue
+        if not include_deferred and _tool_is_deferred(tool):
             continue
         chat_tool = responses_tool_to_chat_tool(tool)
         if not chat_tool:
@@ -2094,6 +2157,23 @@ def responses_tools_to_chat_tools(tools: Any) -> List[Dict[str, Any]]:
     if dropped:
         _log_dropped_tools(dropped)
     return converted
+
+
+def merge_chat_tools(*tool_lists: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """按 function name 合并 chat tools, 保留首次出现顺序。"""
+    merged: List[Dict[str, Any]] = []
+    seen_names: set = set()
+    for tools in tool_lists:
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+            function = tool.get("function")
+            name = function.get("name") if isinstance(function, dict) else None
+            if not isinstance(name, str) or not name or name in seen_names:
+                continue
+            seen_names.add(name)
+            merged.append(tool)
+    return merged
 
 
 _DROPPED_TOOLS_LOG_STATE: Dict[str, Tuple[float, int]] = {}
@@ -2183,6 +2263,7 @@ def responses_request_to_chat_completions(
     """
     system_messages: List[Dict[str, Any]] = []
     messages: List[Dict[str, Any]] = []
+    loaded_response_tools: List[Any] = []
     instructions = body.get("instructions")
     if isinstance(instructions, str) and instructions.strip():
         system_messages.append({"role": "system", "content": instructions})
@@ -2239,21 +2320,41 @@ def responses_request_to_chat_completions(
                 messages.append({"role": "user", "content": str(item)})
                 continue
             item_type = item.get("type")
-            if item_type == "function_call":
+            if item_type in ("function_call", "custom_tool_call"):
                 # assistant tool_call: 先 flush 所有 deferred user 消息
                 _flush_visible()
                 call_id = item.get("call_id") or item.get("id") or f"call_proxy_{now_ms()}"
-                arguments = item.get("arguments", "")
-                if not isinstance(arguments, str):
-                    arguments = json_dumps_compact(arguments)
+                name = responses_namespace_flat_name(
+                    item.get("namespace"),
+                    item.get("name") or "tool",
+                )
+                if item_type == "custom_tool_call":
+                    arguments = json_dumps_compact({"input": item.get("input") or ""})
+                else:
+                    arguments = item.get("arguments", "")
+                    if not isinstance(arguments, str):
+                        arguments = json_dumps_compact(arguments)
                 # 性能优化: OrderedDict 保留插入序, 多次赋值无 list() 复制
                 pending_tool_calls[call_id] = {
                     "id": call_id,
                     "type": "function",
-                    "function": {"name": item.get("name") or "tool", "arguments": arguments},
+                    "function": {"name": name, "arguments": arguments},
                 }
                 continue
-            if item_type in ("function_call_output", "tool_result"):
+            if item_type == "tool_search_call":
+                _flush_visible()
+                call_id = item.get("call_id") or item.get("id") or f"call_search_proxy_{now_ms()}"
+                arguments = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
+                pending_tool_calls[call_id] = {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": "tool_search",
+                        "arguments": json_dumps_compact(arguments),
+                    },
+                }
+                continue
+            if item_type in ("function_call_output", "custom_tool_call_output", "tool_result"):
                 # tool result: 先 flush assistant tool_calls
                 _flush_pending()
                 call_id = item.get("call_id") or item.get("id") or ""
@@ -2269,6 +2370,25 @@ def responses_request_to_chat_completions(
                 # user-visible copy is only for upstreams that ignore tool roles.
                 if tool_result_visible_fallback and output_text:
                     deferred_visible_blocks.append((call_id, output_text))
+                continue
+            if item_type == "tool_search_output":
+                _flush_pending()
+                call_id = item.get("call_id") or item.get("id") or ""
+                output_tools = item.get("tools") if isinstance(item.get("tools"), list) else []
+                loaded_response_tools.extend(output_tools)
+                loaded_names = list(responses_tool_route_map(output_tools).keys())
+                search_content = json_dumps_compact({"loaded_tools": loaded_names})
+                if call_id:
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": search_content,
+                    })
+                else:
+                    messages.append({
+                        "role": "user",
+                        "content": f"<tool_search_output>{search_content}</tool_search_output>",
+                    })
                 continue
             # 其他类型: 先 flush 所有累积
             _flush_visible()
@@ -2370,7 +2490,18 @@ def responses_request_to_chat_completions(
         payload["temperature"] = body["temperature"]
     if isinstance(body.get("top_p"), (int, float)):
         payload["top_p"] = body["top_p"]
-    tools = responses_tools_to_chat_tools(body.get("tools"))
+    request_tools = body.get("tools")
+    has_client_tool_search = bool(
+        isinstance(request_tools, list)
+        and any(_is_client_executed_tool_search(tool) for tool in request_tools)
+    )
+    tools = responses_tools_to_chat_tools(
+        request_tools,
+        include_deferred=not has_client_tool_search,
+    )
+    # tool_search_output 中的工具即使仍标记 defer_loading, 也已经被本地搜索选中。
+    loaded_tools = responses_tools_to_chat_tools(loaded_response_tools, include_deferred=True)
+    tools = merge_chat_tools(tools, loaded_tools)
     if tools:
         payload["tools"] = tools
     # WHY: Only set tool_choice when tools are present. Upstream APIs
@@ -2822,6 +2953,24 @@ def codex_function_call_item(
     return item
 
 
+def codex_chat_tool_call_item(
+    tool_call: Dict[str, Any],
+    offset: int = 0,
+) -> Dict[str, Any]:
+    """Chat tool_call -> Codex Responses item, including client tool_search."""
+    name = str(tool_call.get("name") or "tool")
+    if name == "tool_search":
+        arguments = parse_tool_arguments(tool_call.get("arguments", ""))
+        return {
+            "type": "tool_search_call",
+            "call_id": tool_call.get("id") or f"call_search_proxy_{now_ms()}_{offset}",
+            "execution": "client",
+            "status": "completed",
+            "arguments": arguments,
+        }
+    return codex_function_call_item(tool_call, offset, normalize_shell_aliases=False)
+
+
 def filter_thinking_text_delta(text: str, state: Dict[str, Any]) -> str:
     if not text:
         return ""
@@ -3125,7 +3274,7 @@ def chat_completion_json_to_responses(
         output.append({"id": response_output_item_id(), "type": "message", "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": output_text}]})
     parsed_tool_calls = chat_message_tool_call_payloads(message) + pseudo_tool_calls
     for offset, tool_call in enumerate(parsed_tool_calls):
-        output.append(codex_function_call_item(normalize_tool_call_name_for_tools(tool_call, tools), offset, normalize_shell_aliases=False))
+        output.append(codex_chat_tool_call_item(normalize_tool_call_name_for_tools(tool_call, tools), offset))
     response_payload = responses_completed_payload(response_id(), model, output, input_tokens, output_text)
     if _wants_thinking:
         # WHY: Stamp the thinking flag onto the converted payload so callers that
