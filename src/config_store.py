@@ -98,6 +98,19 @@ def _int_from_config(value: Any, default: int = 0) -> int:
     return default
 
 
+def _float_from_config(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return default
+    return default
+
+
 def bool_from_config(value: Any, default: bool = False) -> bool:
     if isinstance(value, bool):
         return value
@@ -131,6 +144,10 @@ class ModelConfig:
     # “只有 reasoning, 既无 output_text 也无 function_call”的空回合, 客户端
     # 表现为“模型说要做什么但工具没执行 / 输出中断”。0 = 不重试 (旧行为)。
     empty_turn_retries: int = 1
+    upstream_max_concurrency: int = 1
+    rate_limit_max_retries: int = 3
+    rate_limit_base_delay: float = 1.0
+    rate_limit_max_delay: float = 20.0
 
     def __post_init__(self):
         # WHY: enable_thinking implies the model returns reasoning_content,
@@ -168,6 +185,10 @@ class ModelConfig:
             supports_reasoning=bool_from_config(data.get("supports_reasoning"), default_supports_reasoning(model_id, upstream_model)),
             enable_thinking=bool_from_config(data.get("enable_thinking"), "deepseek" in f"{model_id} {upstream_model}".lower() or "glm" in f"{model_id} {upstream_model}".lower()),
             empty_turn_retries=max(0, _int_from_config(data.get("empty_turn_retries"), 1)),
+            upstream_max_concurrency=max(1, _int_from_config(data.get("upstream_max_concurrency"), 1)),
+            rate_limit_max_retries=min(10, max(0, _int_from_config(data.get("rate_limit_max_retries"), 3))),
+            rate_limit_base_delay=max(0.0, _float_from_config(data.get("rate_limit_base_delay"), 1.0)),
+            rate_limit_max_delay=max(0.0, _float_from_config(data.get("rate_limit_max_delay"), 20.0)),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -185,6 +206,10 @@ class ModelConfig:
             "supports_reasoning": self.supports_reasoning,
             "enable_thinking": self.enable_thinking,
             "empty_turn_retries": self.empty_turn_retries,
+            "upstream_max_concurrency": self.upstream_max_concurrency,
+            "rate_limit_max_retries": self.rate_limit_max_retries,
+            "rate_limit_base_delay": self.rate_limit_base_delay,
+            "rate_limit_max_delay": self.rate_limit_max_delay,
         }
 
 

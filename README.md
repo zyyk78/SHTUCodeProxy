@@ -68,6 +68,14 @@
 
 - **max_context_tokens**用于广播当前模型的参数，没啥用
 
+- **upstream_max_concurrency**：同一上游模型允许同时进行的请求数，默认 `1`；不同模型之间仍可并行。队列会一直保持到流式响应关闭。
+
+- **rate_limit_max_retries**：上游返回 HTTP 429 后的最大重试次数，默认 `3`，设为 `0` 可禁用限流重试。
+
+- **rate_limit_base_delay**&**rate_limit_max_delay**：普通 429 的指数退避起始秒数与上限，默认分别为 `1.0`、`20.0`。若上游返回 `Retry-After` 或正文中包含 `Try again in N seconds`，优先按上游提示等待。等待期间流式客户端会收到不终止会话的 SSE 注释警告，非流式响应会带 HTTP `Warning` 头。
+
+转换模式下，如果上游已经输出部分内容但未发送正常终止事件就 EOF，或读取过程中发生连接重置/超时，代理不会再把部分响应当作正常完成。Codex 返回 `retryable_error`，由客户端自动重试；Claude 会先由代理发起一次非流式恢复请求，恢复失败才返回 `overloaded_error`（非流式为 HTTP 529），不再把部分响应当作正常完成。原生透传路径保持原行为。
+
 - **supports_reasoning**&**enable_thinking**基本都支持，填true即可
 
 后两个是透传模式，会直接转发请求到目标网址，唯一的区别就是会将请求模型中的地址从**name**替换为**upstream_model**，也就是替换为你真正要请求的模型名称，不过claudecode和codex请赋予不同的名称且指向对应的真实请求地址

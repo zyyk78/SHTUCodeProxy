@@ -10,17 +10,20 @@ from __future__ import annotations
 
 import ast
 import copy
+import io
 import os
 import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
 import socket
 from collections import OrderedDict
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -1952,26 +1955,38 @@ def responses_tool_route_map(tools: Any) -> Dict[str, Tuple[str, str, bool]]:
     return mapping
 
 
-# 进程级工具路由注册表: 上行展开时写入, 下行解码时读取。
-# WHY 用注册表而不是逐个调用点传参: 发射工具调用 item 的地方有 3 处
-# (transformer 的 chat->responses、proxy 的流式发射、proxy 的 stream_bridge),
-# 而这张表来自**本次请求的 body**, 漏传一处就退化成 "unsupported call"
-# 这种静默失败。注册表由同一次请求的上行转换填充, 读取永远发生在填充之后,
-# 且键空间有界(客户端工具清单大小)。
-_CODEX_TOOL_ROUTE_REGISTRY: Dict[str, Tuple[str, str, bool]] = {}
+# 每个请求线程独立的工具路由注册表，避免并发请求互相覆盖。
+_CODEX_TOOL_ROUTE_LOCAL = threading.local()
+
+
+def _codex_tool_route_registry() -> Dict[str, Tuple[str, str, bool]]:
+    registry = getattr(_CODEX_TOOL_ROUTE_LOCAL, "registry", None)
+    if registry is None:
+        registry = {}
+        _CODEX_TOOL_ROUTE_LOCAL.registry = registry
+    return registry
+
+
+def _set_client_tool_search_active(active: bool) -> None:
+    _CODEX_TOOL_ROUTE_LOCAL.client_tool_search = active
+
+
+def _client_tool_search_active() -> bool:
+    return bool(getattr(_CODEX_TOOL_ROUTE_LOCAL, "client_tool_search", False))
 
 
 def register_responses_tool_routes(tools: Any) -> Dict[str, Tuple[str, str, bool]]:
-    """把本次请求的工具路由表并入进程级注册表, 返回解析出的映射。"""
+    """把本次请求的工具路由表并入当前线程的注册表, 返回解析出的映射。"""
     mapping = responses_tool_route_map(tools)
     if mapping:
-        _CODEX_TOOL_ROUTE_REGISTRY.update(mapping)
+        _codex_tool_route_registry().update(mapping)
     return mapping
 
 
 def reset_codex_tool_route_registry() -> None:
     """仅供测试使用。"""
-    _CODEX_TOOL_ROUTE_REGISTRY.clear()
+    _codex_tool_route_registry().clear()
+    _set_client_tool_search_active(False)
 
 
 def codex_tool_call_target(
@@ -1984,7 +1999,7 @@ def codex_tool_call_target(
     保持普通 ``function_call`` 且不输出 ``namespace`` 字段。
     """
     name = str(flat_name or "").strip()
-    registry = _CODEX_TOOL_ROUTE_REGISTRY if route_registry is None else route_registry
+    registry = _codex_tool_route_registry() if route_registry is None else route_registry
     hit = registry.get(name)
     if hit:
         namespace, bare, is_custom = hit
@@ -1996,7 +2011,7 @@ def responses_output_tool_calls(output: Any) -> List[Dict[str, Any]]:
     """Responses ``output`` 数组 -> 内部扁平 tool_call 列表（空回合重试用）。
 
     WHY 重试时需要它: ``chat_completion_json_to_responses()`` 已经把拍平名解回了
-    (name, namespace), 而下游 ``codex_function_call_item()`` 靠**拍平名**查进程级
+    (name, namespace), 而下游 ``codex_function_call_item()`` 靠**拍平名**查当前请求的
     路由表来还原 namespace。这里把扁平原样拼回去, 就能直接喂给
     ``merge_tool_call_payloads()`` 复用同一条发射路径, 不会把 namespace 弄丢。
 
@@ -2114,7 +2129,9 @@ def responses_tools_to_chat_tools(
     """
     if not isinstance(tools, list):
         return []
-    # 填充进程级工具路由注册表, 供回程把拍平名解回 (namespace, 成员名, 是否 freeform)。
+    if any(_is_client_executed_tool_search(tool) for tool in tools):
+        _set_client_tool_search_active(True)
+    # 填充当前线程的工具路由注册表, 供回程把拍平名解回 (namespace, 成员名, 是否 freeform)。
     register_responses_tool_routes(tools)
     converted: List[Dict[str, Any]] = []
     seen_names: set = set()
@@ -2344,7 +2361,13 @@ def responses_request_to_chat_completions(
             if item_type == "tool_search_call":
                 _flush_visible()
                 call_id = item.get("call_id") or item.get("id") or f"call_search_proxy_{now_ms()}"
-                arguments = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
+                raw_arguments = item.get("arguments")
+                if isinstance(raw_arguments, dict):
+                    arguments = raw_arguments
+                elif isinstance(raw_arguments, str):
+                    arguments = parse_tool_arguments(raw_arguments)
+                else:
+                    arguments = {}
                 pending_tool_calls[call_id] = {
                     "id": call_id,
                     "type": "function",
@@ -2495,6 +2518,7 @@ def responses_request_to_chat_completions(
         isinstance(request_tools, list)
         and any(_is_client_executed_tool_search(tool) for tool in request_tools)
     )
+    _set_client_tool_search_active(has_client_tool_search)
     tools = responses_tools_to_chat_tools(
         request_tools,
         include_deferred=not has_client_tool_search,
@@ -2617,15 +2641,152 @@ def upstream_error_details(exc: urllib.error.HTTPError) -> Dict[str, Any]:
     return {"type": err_type, "message": msg}
 
 
-def open_upstream(payload: Dict[str, Any], auth_token: str, upstream_url: str, timeout: int, api_format: str = "responses") -> urllib.response.addinfourl:
+_UPSTREAM_SEMAPHORES: Dict[Tuple[str, str, int], threading.BoundedSemaphore] = {}
+_UPSTREAM_SEMAPHORES_LOCK = threading.Lock()
+
+
+def _upstream_request_options(model_config: Optional[ModelConfig]) -> Tuple[int, int, float, float]:
+    concurrency = max(1, int(getattr(model_config, "upstream_max_concurrency", 1) or 1))
+    max_retries = min(10, max(0, int(getattr(model_config, "rate_limit_max_retries", 3) or 0)))
+    base_delay = max(0.0, float(getattr(model_config, "rate_limit_base_delay", 1.0)))
+    max_delay = max(0.0, float(getattr(model_config, "rate_limit_max_delay", 20.0)))
+    return concurrency, max_retries, base_delay, max_delay
+
+
+def _upstream_semaphore(queue_key: Tuple[str, str], concurrency: int) -> threading.BoundedSemaphore:
+    key = (queue_key[0], queue_key[1], concurrency)
+    with _UPSTREAM_SEMAPHORES_LOCK:
+        semaphore = _UPSTREAM_SEMAPHORES.get(key)
+        if semaphore is None:
+            semaphore = threading.BoundedSemaphore(concurrency)
+            _UPSTREAM_SEMAPHORES[key] = semaphore
+        return semaphore
+
+
+class _QueuedUpstreamResponse:
+    def __init__(self, response: Any, release: Any) -> None:
+        self._response = response
+        self._release = release
+        self._closed = False
+
+    def __enter__(self) -> "_QueuedUpstreamResponse":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self.close()
+        return False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._response, name)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._response.close()
+        finally:
+            self._release()
+
+
+def _read_http_error_body(exc: urllib.error.HTTPError) -> bytes:
+    try:
+        body = exc.read()
+    except Exception:
+        body = b""
+    exc.fp = io.BytesIO(body)
+    exc.file = exc.fp
+    exc.read = exc.fp.read
+    return body
+
+
+def _retry_after_seconds(exc: urllib.error.HTTPError, body: bytes) -> Optional[float]:
+    value = exc.headers.get("Retry-After") if exc.headers else None
+    if value:
+        try:
+            return max(0.0, float(value.strip()))
+        except (ValueError, AttributeError):
+            try:
+                return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
+            except (TypeError, ValueError, OverflowError):
+                pass
+    match = re.search(rb"try again in\s+(\d+(?:\.\d+)?)\s+seconds?", body, re.IGNORECASE)
+    if match:
+        return float(match.group(1))
+    return None
+
+
+def open_upstream_request(
+    request: urllib.request.Request,
+    timeout: int,
+    queue_key: Tuple[str, str],
+    model_config: Optional[ModelConfig] = None,
+    on_rate_limit: Optional[Any] = None,
+) -> Any:
+    concurrency, max_retries, base_delay, max_delay = _upstream_request_options(model_config)
+    semaphore = _upstream_semaphore(queue_key, concurrency)
+    wait_started = time.monotonic()
+    acquired = semaphore.acquire(blocking=False)
+    if not acquired:
+        log_info(f"upstream queued model={queue_key[1]}")
+        semaphore.acquire()
+        log_info(f"upstream queue acquired model={queue_key[1]} waited={time.monotonic() - wait_started:.2f}s")
+    response_open = False
+    try:
+        for attempt in range(max_retries + 1):
+            try:
+                response = urllib.request.urlopen(request, timeout=timeout)
+                queued_response = _QueuedUpstreamResponse(response, semaphore.release)
+                response_open = True
+                return queued_response
+            except urllib.error.HTTPError as exc:
+                if exc.code != 429:
+                    raise
+                body = _read_http_error_body(exc)
+                if attempt >= max_retries:
+                    raise
+                retry_after = _retry_after_seconds(exc, body)
+                backoff = min(max_delay, base_delay * (2 ** attempt))
+                delay = max(backoff, retry_after or 0.0)
+                log_warn(
+                    f"upstream rate limited model={queue_key[1]} "
+                    f"attempt={attempt + 1}/{max_retries + 1} retry_in={delay:.2f}s"
+                )
+                if on_rate_limit is not None:
+                    warning = body.decode("utf-8", errors="replace")[:500]
+                    on_rate_limit(warning, delay)
+                exc.close()
+                if delay > 0:
+                    time.sleep(delay)
+    finally:
+        if not response_open:
+            semaphore.release()
+
+
+def open_upstream(
+    payload: Dict[str, Any],
+    auth_token: str,
+    upstream_url: str,
+    timeout: int,
+    api_format: str = "responses",
+    model_config: Optional[ModelConfig] = None,
+    on_rate_limit: Optional[Any] = None,
+) -> Any:
     data = _orjson_dumps(payload)
     headers = {
         "content-type": "application/json",
         "accept": "text/event-stream" if payload.get("stream") else "application/json",
         "authorization": f"Bearer {auth_token}",
     }
-    request = urllib.request.Request(normalize_upstream_url(upstream_url, api_format), data=data, headers=headers, method="POST")
-    return urllib.request.urlopen(request, timeout=timeout)
+    target_url = normalize_upstream_url(upstream_url, api_format)
+    request = urllib.request.Request(target_url, data=data, headers=headers, method="POST")
+    return open_upstream_request(
+        request,
+        timeout,
+        (target_url, str(payload.get("model") or "")),
+        model_config=model_config,
+        on_rate_limit=on_rate_limit,
+    )
 
 
 def iter_sse_lines(response: urllib.response.addinfourl) -> Iterable[Tuple[Optional[str], str]]:
@@ -2956,10 +3117,12 @@ def codex_function_call_item(
 def codex_chat_tool_call_item(
     tool_call: Dict[str, Any],
     offset: int = 0,
+    client_tool_search: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Chat tool_call -> Codex Responses item, including client tool_search."""
     name = str(tool_call.get("name") or "tool")
-    if name == "tool_search":
+    search_enabled = _client_tool_search_active() if client_tool_search is None else client_tool_search
+    if name == "tool_search" and search_enabled:
         arguments = parse_tool_arguments(tool_call.get("arguments", ""))
         return {
             "type": "tool_search_call",

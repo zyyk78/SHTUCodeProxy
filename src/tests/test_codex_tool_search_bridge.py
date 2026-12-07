@@ -1,8 +1,11 @@
 """Codex client-executed Tool Search and custom-tool history conversion."""
 
+import threading
+
 from transformer import (
     chat_completion_json_to_responses,
     codex_chat_tool_call_item,
+    codex_tool_call_target,
     find_unsupported_tools,
     reset_codex_tool_route_registry,
     responses_request_to_chat_completions,
@@ -109,7 +112,7 @@ def test_chat_tool_search_call_maps_to_client_execution_item():
         "id": "search_1",
         "name": "tool_search",
         "arguments": '{"query":"github issue","limit":8}',
-    })
+    }, client_tool_search=True)
     assert item == {
         "type": "tool_search_call",
         "call_id": "search_1",
@@ -186,3 +189,60 @@ def test_custom_tool_format_syntax_is_forwarded():
     })
     assert "Required raw input format" in converted["function"]["description"]
     assert "*** Begin Patch" in converted["function"]["description"]
+
+
+def test_plain_function_named_tool_search_remains_function_call():
+    reset_codex_tool_route_registry()
+    responses_tools_to_chat_tools([_fn("tool_search")])
+    item = codex_chat_tool_call_item({
+        "id": "plain_1",
+        "name": "tool_search",
+        "arguments": "{}",
+    })
+    assert item["type"] == "function_call"
+
+
+def test_string_tool_search_arguments_are_preserved():
+    reset_codex_tool_route_registry()
+    body = {
+        "model": "test",
+        "tools": [_tool_search()],
+        "input": [
+            {
+                "type": "tool_search_call",
+                "call_id": "search_string",
+                "arguments": '{"query":"filesystem"}',
+            },
+            {
+                "type": "tool_search_output",
+                "call_id": "search_string",
+                "tools": [],
+            },
+        ],
+    }
+    payload = responses_request_to_chat_completions(body, "test")
+    assistant = next(message for message in payload["messages"] if message.get("tool_calls"))
+    arguments = assistant["tool_calls"][0]["function"]["arguments"]
+    assert '"query":"filesystem"' in arguments
+
+
+def test_route_registry_is_isolated_between_request_threads():
+    reset_codex_tool_route_registry()
+    responses_tools_to_chat_tools([{
+        "type": "custom",
+        "name": "apply_patch",
+        "description": "custom in main request",
+    }])
+    finished = threading.Event()
+
+    def other_request():
+        reset_codex_tool_route_registry()
+        responses_tools_to_chat_tools([_fn("apply_patch")])
+        finished.set()
+
+    thread = threading.Thread(target=other_request)
+    thread.start()
+    thread.join()
+    assert finished.is_set()
+    assert codex_tool_call_target("apply_patch")[2] is True
+    reset_codex_tool_route_registry()

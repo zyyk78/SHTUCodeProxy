@@ -15,6 +15,7 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+import http.client
 import socket
 import ssl
 import ipaddress
@@ -102,7 +103,7 @@ from transformer import (
     responses_request_to_chat_completions, responses_request_to_model_upstream,
     needs_conversion,
     # Upstream
-    normalize_upstream_url, upstream_error_message, upstream_error_details, open_upstream, iter_sse_lines,
+    normalize_upstream_url, upstream_error_message, upstream_error_details, open_upstream, open_upstream_request, iter_sse_lines,
     # SSE events
     chat_tool_call_payloads, tool_call_kind_from_payloads, extract_text_delta,
     # Tool arguments
@@ -231,6 +232,9 @@ def send_json(handler: BaseHTTPRequestHandler, status: int, payload: Dict[str, A
         handler.send_header("content-type", "application/json; charset=utf-8")
         handler.send_header("content-length", str(len(data)))
         handler.send_header("access-control-allow-origin", "*")
+        warning = getattr(handler, "_upstream_warning_header", None)
+        if warning:
+            handler.send_header("warning", warning)
         handler.end_headers()
         handler.wfile.write(data)
     except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
@@ -238,12 +242,18 @@ def send_json(handler: BaseHTTPRequestHandler, status: int, payload: Dict[str, A
 
 
 def send_sse_headers(handler: BaseHTTPRequestHandler) -> None:
+    if getattr(handler, "_sse_headers_sent", False):
+        return
     handler.send_response(200)
     handler.send_header("content-type", "text/event-stream; charset=utf-8")
     handler.send_header("cache-control", "no-cache")
     handler.send_header("connection", "close")
     handler.send_header("x-accel-buffering", "no")
+    warning = getattr(handler, "_upstream_warning_header", None)
+    if warning:
+        handler.send_header("warning", warning)
     handler.end_headers()
+    handler._sse_headers_sent = True
 
 
 def _response_is_sse(response) -> bool:
@@ -548,6 +558,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         send_json(self, 404, {"type": "error", "error": {"type": "not_found_error", "message": "Not found"}})
 
     def do_POST(self) -> None:
+        self._reset_downstream_request_state()
         if not self.check_ip():
             return
         if not self.check_auth():
@@ -652,6 +663,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 log_warn(f"rejected request with unsupported built-in tools types={','.join(unsupported_tools)}")
                 return
             stream = False if classifier_request and "stream" not in body else request_stream_enabled(body, config.default_stream)
+            self._downstream_stream = stream
             model_config = config.find_model(body.get("model"))
             upstream_url = os.getenv("UPSTREAM_RESPONSES_URL") or model_config.base_url
             fallback_model = os.getenv("UPSTREAM_MODEL") or model_config.model_id
@@ -759,6 +771,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 log_warn(f"rejected codex request with unsupported built-in tools types={','.join(unsupported_tools)}")
                 return
             stream = request_stream_enabled(body, config.default_stream)
+            self._downstream_stream = stream
             model_config = config.find_model(body.get("model"))
             upstream_url = os.getenv("UPSTREAM_RESPONSES_URL") or model_config.base_url
             fallback_model = os.getenv("UPSTREAM_MODEL") or model_config.model_id
@@ -893,6 +906,130 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 return
         send_json(self, 404, {"type": "error", "error": {"type": "not_found_error", "message": "Not found"}})
 
+    def _reset_downstream_request_state(self) -> None:
+        self._upstream_warning_header = None
+        self._sse_headers_sent = False
+        self._downstream_stream = False
+
+    @staticmethod
+    def _upstream_incomplete_message(detail: str = "") -> str:
+        message = "Upstream stream ended before completion. Please retry the request."
+        return f"{message} ({detail})" if detail else message
+
+    def _log_upstream_incomplete(self, model_config: ModelConfig, output_text: str, tool_calls: List[Dict[str, Any]], detail: str = "") -> None:
+        log_error(
+            f"upstream incomplete stream model={model_config.model_id} "
+            f"chars={len(output_text)} tools={len(tool_calls)} {detail}"
+        )
+
+    def _emit_codex_upstream_incomplete(
+        self,
+        emit: Any,
+        request_id: str,
+        model_config: ModelConfig,
+        output_text: str,
+        tool_calls: List[Dict[str, Any]],
+        detail: str = "",
+    ) -> None:
+        self._log_upstream_incomplete(model_config, output_text, tool_calls, detail)
+        emit("response.failed", {"response": {
+            "id": request_id,
+            "status": "failed",
+            "error": {"type": "retryable_error", "message": self._upstream_incomplete_message(detail)},
+        }})
+        write_data_sse(self, "[DONE]")
+        self.close_connection = True
+
+    def _try_recover_anthropic_upstream_incomplete(
+        self,
+        body: Dict[str, Any],
+        upstream_payload: Dict[str, Any],
+        auth_token: str,
+        upstream_url: str,
+        timeout: int,
+        model_config: ModelConfig,
+        start_index: int,
+        open_text_index: Optional[int] = None,
+        open_thinking_index: Optional[int] = None,
+    ) -> bool:
+        retry_payload = dict(upstream_payload)
+        retry_payload["stream"] = False
+        retry_payload.pop("stream_options", None)
+        attempts = max(0, int(getattr(model_config, "empty_turn_retries", 1) or 0))
+        for attempt in range(attempts):
+            try:
+                log_warn(f"anthropic incomplete stream recovery model={model_config.model_id} attempt={attempt + 1}/{attempts}")
+                with open_upstream(
+                    retry_payload,
+                    auth_token,
+                    upstream_url,
+                    timeout,
+                    model_config.api_format,
+                    model_config=model_config,
+                    on_rate_limit=self._upstream_rate_limit_warning,
+                ) as response:
+                    raw = response.read().decode("utf-8", errors="replace")
+                upstream_json = _orjson_loads(raw)
+                if model_config.api_format == "chat_completions":
+                    converted = chat_completion_json_to_responses(
+                        upstream_json,
+                        model_config.model_id,
+                        estimate_value_tokens(body.get("messages")),
+                        retry_payload.get("tools") if isinstance(retry_payload.get("tools"), list) else None,
+                        thinking_requested(body),
+                    )
+                else:
+                    converted = upstream_json
+                if responses_output_has_content(converted.get("output")):
+                    anthropic_msg = responses_json_to_anthropic_message(converted, model_config)
+                    next_index = start_index
+                    for open_index in (open_thinking_index, open_text_index):
+                        if open_index is not None:
+                            write_sse(self, "content_block_stop", {"type": "content_block_stop", "index": open_index})
+                            next_index = max(next_index, open_index + 1)
+                    self._emit_anthropic_message_as_stream(anthropic_msg, next_index)
+                    return True
+            except Exception as exc:
+                log_error(f"anthropic incomplete stream recovery failed model={model_config.model_id} error={exc}")
+        return False
+
+    def _emit_anthropic_upstream_incomplete(
+        self,
+        model_config: ModelConfig,
+        output_text: str,
+        tool_calls: List[Dict[str, Any]],
+        detail: str = "",
+    ) -> None:
+        self._log_upstream_incomplete(model_config, output_text, tool_calls, detail)
+        write_sse(self, "error", {
+            "type": "error",
+            "error": {"type": "overloaded_error", "message": self._upstream_incomplete_message(detail)},
+        })
+        self.close_connection = True
+
+    def _send_json_upstream_incomplete(self, model_config: ModelConfig, responses: bool, detail: str = "") -> None:
+        self._log_upstream_incomplete(model_config, "", [], detail)
+        message = self._upstream_incomplete_message(detail)
+        if responses:
+            send_json(self, 502, responses_error_payload(message, "retryable_error"))
+        else:
+            send_json(self, 529, {"type": "error", "error": {"type": "overloaded_error", "message": message}})
+
+    def _upstream_rate_limit_warning(self, message: str, delay: float) -> None:
+        self._upstream_warning_header = (
+            f'299 SHTUCodeProxy "Upstream rate limited; retrying in {delay:.2f} seconds"'
+        )
+        if not getattr(self, "_downstream_stream", False):
+            return
+        send_sse_headers(self)
+        warning_text = " ".join(message.splitlines())
+        payload = f": upstream rate limited: {warning_text}; retrying in {delay:.2f}s\n\n"
+        try:
+            self.wfile.write(payload.encode("utf-8"))
+            self.wfile.flush()
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+            pass
+
     @staticmethod
     def _passthrough_target_url(upstream_url: str, route: str) -> str:
         """按 provider base_url 形态拼接透传端点.
@@ -916,6 +1053,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         上游本身就支持 Anthropic/Responses 原生格式, 无需转换.
         """
         stream = request_stream_enabled(body, model_config.default_stream if hasattr(model_config, 'default_stream') else True)
+        self._downstream_stream = stream
         payload = dict(body)
         # 移除 proxy 内部标记
         payload.pop("_thinking_requested", None)
@@ -940,7 +1078,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
         request = urllib.request.Request(target_url, data=data, headers=headers, method="POST")
 
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with open_upstream_request(
+                request,
+                timeout,
+                (target_url, str(payload.get("model") or "")),
+                model_config=model_config,
+                on_rate_limit=self._upstream_rate_limit_warning,
+            ) as response:
                 if stream and _response_is_sse(response):
                     # 直接中继 SSE 流
                     send_sse_headers(self)
@@ -969,14 +1113,20 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                     self.close_connection = True
                 else:
-                    # 非流式: 直接中继 JSON
                     raw = response.read()
-                    self.send_response(200)
-                    self.send_header("content-type", "application/json; charset=utf-8")
-                    self.send_header("content-length", str(len(raw)))
-                    self.send_header("access-control-allow-origin", "*")
-                    self.end_headers()
-                    self.wfile.write(raw)
+                    if getattr(self, "_sse_headers_sent", False):
+                        self.wfile.write(b"data: " + raw + b"\n\n")
+                        self.close_connection = True
+                    else:
+                        self.send_response(200)
+                        self.send_header("content-type", "application/json; charset=utf-8")
+                        self.send_header("content-length", str(len(raw)))
+                        self.send_header("access-control-allow-origin", "*")
+                        warning = getattr(self, "_upstream_warning_header", None)
+                        if warning:
+                            self.send_header("warning", warning)
+                        self.end_headers()
+                        self.wfile.write(raw)
         except urllib.error.HTTPError as exc:
             # ponytail: passthrough must relay bytes verbatim — never orjson.loads + dumps
             # the upstream body, it changes field ordering / number precision and violates
@@ -985,12 +1135,19 @@ class ProxyHandler(BaseHTTPRequestHandler):
             raw = exc.read()
             log_error(f"passthrough upstream error model={model_config.model_id} status={exc.code} body={raw[:200]!r}")
             try:
-                self.send_response(exc.code)
-                self.send_header("content-type", exc.headers.get("content-type", "application/json; charset=utf-8"))
-                self.send_header("content-length", str(len(raw)))
-                self.send_header("access-control-allow-origin", "*")
-                self.end_headers()
-                self.wfile.write(raw)
+                if getattr(self, "_sse_headers_sent", False):
+                    self.wfile.write(b"event: error\ndata: " + raw + b"\n\n")
+                    self.close_connection = True
+                else:
+                    self.send_response(exc.code)
+                    self.send_header("content-type", exc.headers.get("content-type", "application/json; charset=utf-8"))
+                    self.send_header("content-length", str(len(raw)))
+                    self.send_header("access-control-allow-origin", "*")
+                    warning = getattr(self, "_upstream_warning_header", None)
+                    if warning:
+                        self.send_header("warning", warning)
+                    self.end_headers()
+                    self.wfile.write(raw)
             except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
                 pass
         except (socket.timeout, TimeoutError) as exc:
@@ -1035,6 +1192,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 return
             timeout = int(os.getenv("UPSTREAM_TIMEOUT", str(config.timeout)))
             stream = request_stream_enabled(body, config.default_stream)
+            self._downstream_stream = stream
 
             if model_config.api_format == "responses":
                 # Upstream supports Responses API - forward compact directly
@@ -1050,7 +1208,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 }
                 request = urllib.request.Request(compact_url, data=data, headers=headers, method="POST")
                 try:
-                    with urllib.request.urlopen(request, timeout=timeout) as response:
+                    with open_upstream_request(
+                        request,
+                        timeout,
+                        (compact_url, str(body.get("model") or "")),
+                        model_config=model_config,
+                        on_rate_limit=self._upstream_rate_limit_warning,
+                    ) as response:
                         if stream and _response_is_sse(response):
                             self._relay_responses_sse(body, response, model_config)
                         else:
@@ -1108,7 +1272,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
             if stream and model_config.stream_bridge:
                 try:
-                    with open_upstream(upstream_payload, auth_token, upstream_url, timeout, "chat_completions") as response:
+                    with open_upstream(upstream_payload, auth_token, upstream_url, timeout, "chat_completions", model_config=model_config, on_rate_limit=self._upstream_rate_limit_warning) as response:
                         raw_payload = response.read().decode("utf-8", errors="replace")
                     _upstream_raw = _orjson_loads(raw_payload)
                     if isinstance(_upstream_raw, dict) and _upstream_raw.get("success") is False:
@@ -1127,7 +1291,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     log_error(f"codex compact stream_bridge error: {exc}")
 
-            with open_upstream(upstream_payload, auth_token, upstream_url, timeout, "chat_completions") as response:
+            with open_upstream(upstream_payload, auth_token, upstream_url, timeout, "chat_completions", model_config=model_config, on_rate_limit=self._upstream_rate_limit_warning) as response:
                 raw = response.read().decode("utf-8", errors="replace")
             upstream_result = _orjson_loads(raw)
             if isinstance(upstream_result, dict) and upstream_result.get("success") is False:
@@ -1246,6 +1410,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         thinking_state: Dict[str, Any] = {"in_thinking": False}
         chat_stream_usage: Optional[Dict[str, Any]] = None
         done_payload: Optional[Dict[str, Any]] = None
+        upstream_done_received = False
         input_tokens = estimate_value_tokens(body.get("input"))
         sequence_number = 0
         text_item_started = False
@@ -1276,7 +1441,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             non_stream_payload["stream"] = False
             non_stream_payload.pop("stream_options", None)
             try:
-                with open_upstream(non_stream_payload, auth_token, upstream_url, timeout, model_config.api_format) as response:
+                with open_upstream(non_stream_payload, auth_token, upstream_url, timeout, model_config.api_format, model_config=model_config, on_rate_limit=self._upstream_rate_limit_warning) as response:
                     raw_payload = response.read().decode("utf-8", errors="replace")
                 converted = chat_completion_json_to_responses(
                     _orjson_loads(raw_payload),
@@ -1325,7 +1490,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
         try:
-            with open_upstream(upstream_payload, auth_token, upstream_url, timeout, model_config.api_format) as response:
+            with open_upstream(upstream_payload, auth_token, upstream_url, timeout, model_config.api_format, model_config=model_config, on_rate_limit=self._upstream_rate_limit_warning) as response:
                 log_info(f"upstream connected model={model_config.model_id} format={model_config.api_format} status={getattr(response, 'status', 'unknown')}")
                 for event, data in iter_sse_lines(response):
                     kind, parsed = extract_text_delta(event, data)
@@ -1410,6 +1575,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         self.close_connection = True
                         return
                     elif kind == "done":
+                        upstream_done_received = True
                         done_payload = parsed
                         break
         except urllib.error.HTTPError as exc:
@@ -1423,7 +1589,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 fallback_payload["stream"] = False
                 fallback_payload.pop("stream_options", None)
                 try:
-                    with open_upstream(fallback_payload, auth_token, upstream_url, timeout, model_config.api_format) as response:
+                    with open_upstream(fallback_payload, auth_token, upstream_url, timeout, model_config.api_format, model_config=model_config, on_rate_limit=self._upstream_rate_limit_warning) as response:
                         raw_payload = response.read().decode("utf-8", errors="replace")
                     chat_json = _orjson_loads(raw_payload)
                     converted = chat_completion_json_to_responses(
@@ -1449,11 +1615,32 @@ class ProxyHandler(BaseHTTPRequestHandler):
             log_error(f"codex downstream client disconnected during response stream model={model_config.model_id} event={exc}")
             self.close_connection = True
             return
+        except (socket.timeout, TimeoutError, ConnectionResetError, BrokenPipeError, ConnectionAbortedError, http.client.IncompleteRead) as exc:
+            self._emit_codex_upstream_incomplete(
+                emit,
+                request_id,
+                model_config,
+                "".join(output_text_parts),
+                tool_calls,
+                str(exc),
+            )
+            return
         except Exception as exc:
             log_error(f"codex upstream connection error model={model_config.model_id} format={model_config.api_format} error={exc}")
             emit("response.failed", {"response": {"id": request_id, "status": "failed", "error": {"type": "api_error", "message": f"Upstream connection error: {exc}"}}})
             write_data_sse(self, "[DONE]")
             self.close_connection = True
+            return
+
+        if not upstream_done_received:
+            self._emit_codex_upstream_incomplete(
+                emit,
+                request_id,
+                model_config,
+                "".join(output_text_parts),
+                tool_calls,
+                "missing terminal event",
+            )
             return
 
         output_text = "".join(output_text_parts)
@@ -1513,7 +1700,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             empty_retries = max(0, int(getattr(model_config, "empty_turn_retries", 1) or 0))
             for attempt in range(empty_retries + 1):
                 try:
-                    with open_upstream(retry_payload, auth_token, upstream_url, timeout, model_config.api_format) as response:
+                    with open_upstream(retry_payload, auth_token, upstream_url, timeout, model_config.api_format, model_config=model_config, on_rate_limit=self._upstream_rate_limit_warning) as response:
                         raw_payload = response.read().decode("utf-8", errors="replace")
                     fallback_payload = _orjson_loads(raw_payload)
                     # WHY: Check if non-stream retry returned an error response
@@ -1641,7 +1828,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             upstream_payload["stream"] = False
             upstream_payload.pop("stream_options", None)
             try:
-                with open_upstream(upstream_payload, auth_token, upstream_url, timeout, model_config.api_format) as response:
+                with open_upstream(upstream_payload, auth_token, upstream_url, timeout, model_config.api_format, model_config=model_config, on_rate_limit=self._upstream_rate_limit_warning) as response:
                     raw_payload = response.read().decode("utf-8", errors="replace")
                 _upstream_raw = _orjson_loads(raw_payload)
                 if isinstance(_upstream_raw, dict) and _upstream_raw.get("success") is False:
@@ -1669,7 +1856,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     log_error(f"WARNING empty responses non-stream model={model_config.model_id} attempt={_attempt+1}/2")
                     time.sleep(0.5 * (_attempt + 1))
                     try:
-                        with open_upstream(upstream_payload, auth_token, upstream_url, timeout, model_config.api_format) as retry_resp:
+                        with open_upstream(upstream_payload, auth_token, upstream_url, timeout, model_config.api_format, model_config=model_config, on_rate_limit=self._upstream_rate_limit_warning) as retry_resp:
                             raw_payload = retry_resp.read().decode("utf-8", errors="replace")
                         _upstream_raw = _orjson_loads(raw_payload)
                         if isinstance(_upstream_raw, dict) and _upstream_raw.get("success") is False:
@@ -1707,7 +1894,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             upstream_payload["stream"] = False
             upstream_payload.pop("stream_options", None)
             try:
-                with open_upstream(upstream_payload, auth_token, upstream_url, timeout, model_config.api_format) as response:
+                with open_upstream(upstream_payload, auth_token, upstream_url, timeout, model_config.api_format, model_config=model_config, on_rate_limit=self._upstream_rate_limit_warning) as response:
                     raw_payload = response.read().decode("utf-8", errors="replace")
                 payload = _orjson_loads(raw_payload)
                 if isinstance(payload, dict) and payload.get("success") is False:
@@ -1736,10 +1923,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
         reasoning_item_id = ""
         tool_calls: List[Dict[str, Any]] = []
         done_payload: Optional[Dict[str, Any]] = None
+        upstream_done_received = False
         thinking_state: Dict[str, Any] = {"in_thinking": False}
         chat_stream_usage: Optional[Dict[str, Any]] = None
         try:
-            with open_upstream(upstream_payload, auth_token, upstream_url, timeout, model_config.api_format) as response:
+            with open_upstream(upstream_payload, auth_token, upstream_url, timeout, model_config.api_format, model_config=model_config, on_rate_limit=self._upstream_rate_limit_warning) as response:
                 for event, data in iter_sse_lines(response):
                     kind, parsed = extract_text_delta(event, data)
                     if kind == "delta" and parsed:
@@ -1761,13 +1949,20 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         if co_text:
                             text_parts.append(co_text)
                     elif kind == "done":
+                        upstream_done_received = True
                         done_payload = parsed
                         break
         except urllib.error.HTTPError as exc:
             send_json(self, 502, responses_error_payload(upstream_error_message(exc)))
             return
+        except (socket.timeout, TimeoutError, ConnectionResetError, BrokenPipeError, ConnectionAbortedError, http.client.IncompleteRead) as exc:
+            self._send_json_upstream_incomplete(model_config, True, str(exc))
+            return
         except Exception as exc:
             send_json(self, 502, responses_error_payload(f"Upstream connection error: {exc}"))
+            return
+        if not upstream_done_received:
+            self._send_json_upstream_incomplete(model_config, True, "missing terminal event")
             return
         output_text = "".join(text_parts)
         output: List[Dict[str, Any]] = []
@@ -1900,6 +2095,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # even when reasoning blocks interleaved before/after the text block on a shared counter.
         text_block_index = 0
         done_payload: Optional[Dict[str, Any]] = None
+        upstream_done_received = False
         chat_stream_usage: Optional[Dict[str, Any]] = None
         thinking_state: Dict[str, Any] = {"in_thinking": False}
         # WHY: Collect upstream error info from SSE events so it can be
@@ -1912,7 +2108,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             non_stream_payload.pop("stream_options", None)
             try:
                 for _bridge_attempt in range(3):
-                    with open_upstream(non_stream_payload, auth_token, upstream_url, timeout, model_config.api_format) as response:
+                    with open_upstream(non_stream_payload, auth_token, upstream_url, timeout, model_config.api_format, model_config=model_config, on_rate_limit=self._upstream_rate_limit_warning) as response:
                         raw_payload = response.read().decode("utf-8", errors="replace")
                     chat_json = _orjson_loads(raw_payload)
                     if isinstance(chat_json, dict) and chat_json.get("success") is False:
@@ -2020,7 +2216,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 return
 
         try:
-            with open_upstream(upstream_payload, auth_token, upstream_url, timeout, model_config.api_format) as response:
+            with open_upstream(upstream_payload, auth_token, upstream_url, timeout, model_config.api_format, model_config=model_config, on_rate_limit=self._upstream_rate_limit_warning) as response:
                 log_info(f"upstream connected model={model_config.model_id} format={model_config.api_format} status={getattr(response, 'status', 'unknown')}")
                 for event, data in iter_sse_lines(response):
                     kind, parsed = extract_text_delta(event, data)
@@ -2188,6 +2384,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         self._send_anthropic_stream_error(_err_msg, text_block_started, text_block_stopped, _thinking_block_index)
                         return
                     elif kind == "done":
+                        upstream_done_received = True
                         # WHY: Do NOT break on "done". With OpenAI
                         # stream_options.include_usage=true the usage chunk
                         # arrives AFTER the finish_reason chunk (and after
@@ -2206,7 +2403,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 fallback_payload["stream"] = False
                 fallback_payload.pop("stream_options", None)
                 try:
-                    with open_upstream(fallback_payload, auth_token, upstream_url, timeout, model_config.api_format) as response:
+                    with open_upstream(fallback_payload, auth_token, upstream_url, timeout, model_config.api_format, model_config=model_config, on_rate_limit=self._upstream_rate_limit_warning) as response:
                         raw_payload = response.read().decode("utf-8", errors="replace")
                     chat_json = _orjson_loads(raw_payload)
                     # WHY: genaiapi returns HTTP 200 with {"success": false,
@@ -2234,9 +2431,48 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     log_error(f"stream http error non-stream fallback failed model={model_config.model_id} error={fallback_exc}")
             self._send_anthropic_stream_error(message, text_block_started, text_block_stopped, _thinking_block_index)
             return
+        except (socket.timeout, TimeoutError, ConnectionResetError, BrokenPipeError, ConnectionAbortedError, http.client.IncompleteRead) as exc:
+            if not self._try_recover_anthropic_upstream_incomplete(
+                body,
+                upstream_payload,
+                auth_token,
+                upstream_url,
+                timeout,
+                model_config,
+                _thinking_block_index,
+                text_block_index if text_block_started and not text_block_stopped else None,
+                _thinking_block_index - 1 if thinking_block_started else None,
+            ):
+                self._emit_anthropic_upstream_incomplete(
+                    model_config,
+                    "".join(output_text_parts),
+                    tool_calls,
+                    str(exc),
+                )
+            return
         except Exception as exc:
             log_error(f"upstream connection error model={model_config.model_id} format={model_config.api_format} error={exc}")
             self._send_anthropic_stream_error(f"Upstream connection error: {exc}", text_block_started, text_block_stopped, _thinking_block_index)
+            return
+
+        if not upstream_done_received:
+            if not self._try_recover_anthropic_upstream_incomplete(
+                body,
+                upstream_payload,
+                auth_token,
+                upstream_url,
+                timeout,
+                model_config,
+                _thinking_block_index,
+                text_block_index if text_block_started and not text_block_stopped else None,
+                _thinking_block_index - 1 if thinking_block_started else None,
+            ):
+                self._emit_anthropic_upstream_incomplete(
+                    model_config,
+                    "".join(output_text_parts),
+                    tool_calls,
+                    "missing terminal event",
+                )
             return
 
         output_text = "".join(output_text_parts)
@@ -2294,7 +2530,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 retry_payload["stream"] = False
                 retry_payload.pop("stream_options", None)
                 try:
-                    with open_upstream(retry_payload, auth_token, upstream_url, timeout, model_config.api_format) as retry_resp:
+                    with open_upstream(retry_payload, auth_token, upstream_url, timeout, model_config.api_format, model_config=model_config, on_rate_limit=self._upstream_rate_limit_warning) as retry_resp:
                         raw_retry = retry_resp.read().decode("utf-8", errors="replace")
                     retry_json = _orjson_loads(raw_retry)
                     # WHY: Check if non-stream retry returned an error response
@@ -2478,7 +2714,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         upstream_payload["stream"] = False
         upstream_payload.pop("stream_options", None)
         try:
-            with open_upstream(upstream_payload, auth_token, upstream_url, timeout, model_config.api_format) as response:
+            with open_upstream(upstream_payload, auth_token, upstream_url, timeout, model_config.api_format, model_config=model_config, on_rate_limit=self._upstream_rate_limit_warning) as response:
                 raw_payload = response.read().decode("utf-8", errors="replace")
             payload = _orjson_loads(raw_payload)
             if thinking_requested(body): payload["_thinking_requested"] = True
@@ -2505,7 +2741,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     if _attempt < 2:
                         time.sleep(0.5 * (_attempt + 1))
                         try:
-                            with open_upstream(upstream_payload, auth_token, upstream_url, timeout, model_config.api_format) as retry_resp:
+                            with open_upstream(upstream_payload, auth_token, upstream_url, timeout, model_config.api_format, model_config=model_config, on_rate_limit=self._upstream_rate_limit_warning) as retry_resp:
                                 raw_payload = retry_resp.read().decode("utf-8", errors="replace")
                             payload = _orjson_loads(raw_payload)
                         except Exception as retry_exc:
@@ -2531,10 +2767,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
         reasoning_item_id = ""
         tool_calls: List[Dict[str, Any]] = []
         done_payload: Optional[Dict[str, Any]] = None
+        upstream_done_received = False
         thinking_state: Dict[str, Any] = {"in_thinking": False}
         chat_stream_usage: Optional[Dict[str, Any]] = None
         try:
-            with open_upstream(upstream_payload, auth_token, upstream_url, timeout, model_config.api_format) as response:
+            with open_upstream(upstream_payload, auth_token, upstream_url, timeout, model_config.api_format, model_config=model_config, on_rate_limit=self._upstream_rate_limit_warning) as response:
                 log_info(f"upstream connected model={model_config.model_id} format={model_config.api_format} status={getattr(response, 'status', 'unknown')}")
                 for event, data in iter_sse_lines(response):
                     kind, parsed = extract_text_delta(event, data)
@@ -2553,6 +2790,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         })
                         return
                     elif kind == "done":
+                        upstream_done_received = True
                         done_payload = parsed
                         break
         except urllib.error.HTTPError as exc:
@@ -2560,9 +2798,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
             log_error(f"upstream http error model={model_config.model_id} status={exc.code} body={message[:200]}")
             send_json(self, 502, {"type": "error", "error": {"type": "api_error", "message": message}})
             return
+        except (socket.timeout, TimeoutError, ConnectionResetError, BrokenPipeError, ConnectionAbortedError, http.client.IncompleteRead) as exc:
+            self._send_json_upstream_incomplete(model_config, False, str(exc))
+            return
         except Exception as exc:
             log_error(f"upstream connection error model={model_config.model_id} format={model_config.api_format} error={exc}")
             send_json(self, 502, {"type": "error", "error": {"type": "api_error", "message": f"Upstream connection error: {exc}"}})
+            return
+        if not upstream_done_received:
+            self._send_json_upstream_incomplete(model_config, False, "missing terminal event")
             return
         text = "".join(text_parts)
         content: List[Dict[str, Any]] = []

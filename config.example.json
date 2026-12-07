@@ -23,7 +23,11 @@
       "supports_image": true,
       "supports_audio": false,
       "supports_video": false,
-      "max_context_tokens": "500000"
+      "max_context_tokens": "500000",
+      "upstream_max_concurrency": 1,
+      "rate_limit_max_retries": 3,
+      "rate_limit_base_delay": 1.0,
+      "rate_limit_max_delay": 20.0
     },
     {
       "name": "glm-chat",
