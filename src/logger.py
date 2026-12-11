@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import logging.handlers
 import os
+import re
 import sys
 import threading
 import time
@@ -132,6 +133,33 @@ def now_ms() -> int:
 # 日志写入
 # ---------------------------------------------------------------------------
 
+_UNICODE_ESCAPE_RE = re.compile(r"(?<!\\)\\u([0-9a-fA-F]{4})")
+_UTF16_PAIR_RE = re.compile(r"([\ud800-\udbff])([\udc00-\udfff])")
+
+
+def _decode_unicode_escapes(message: str) -> str:
+    """把上游返回的字面 ``\\uXXXX`` 还原成可读 UTF-8 文本。
+
+    ``\\\\uXXXX`` 保持原样，因为它表示的是转义后的反斜杠，不是转义前缀。
+    孤立 UTF-16 代理位替换为 ``?``，避免 UTF-8 日志写出时抛编码错误。
+    """
+    try:
+        text = _UNICODE_ESCAPE_RE.sub(
+            lambda match: chr(int(match.group(1), 16)),
+            str(message),
+        )
+        text = _UTF16_PAIR_RE.sub(
+            lambda match: chr(
+                0x10000
+                + ((ord(match.group(1)) - 0xD800) << 10)
+                + (ord(match.group(2)) - 0xDC00)
+            ),
+            text,
+        )
+        return text.encode("utf-8", "replace").decode("utf-8", "replace")
+    except Exception:
+        return str(message)
+
 # ponytail: 用 stdlib logging + RotatingFileHandler 替换手写轮转
 # 自带锁（线程安全）、原子 rename（process crash 不丢日志）、延迟写（不用每条 open/close）。
 # 阈值改 1MB×3 备份（原 5MB×1 太激进 — 一旦轮转就把所有老日志 unlink 掉）。
@@ -194,7 +222,7 @@ def _ensure_handlers() -> None:
 def _write_log(line: str) -> None:
     """底层日志写入。handlers 各自按初始化时配置决定是否接收, 本函数不做级别过滤."""
     _ensure_handlers()
-    _logger.debug(line)  # 全部走 DEBUG，handler 端无级别过滤，由调用方 log_*/log_error 控制
+    _logger.debug(_decode_unicode_escapes(str(line)))  # 全部走 DEBUG，handler 端无级别过滤，由调用方 log_*/log_error 控制
 
 
 def log(message: str) -> None:
