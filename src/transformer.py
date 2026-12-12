@@ -1722,6 +1722,12 @@ def anthropic_messages_to_chat_completions(
         payload["temperature"] = body["temperature"]
     if isinstance(body.get("top_p"), (int, float)):
         payload["top_p"] = body["top_p"]
+    if body.get("response_format") is not None:
+        payload["response_format"] = body["response_format"]
+    if body.get("stop_sequences"):
+        payload["stop"] = body["stop_sequences"]
+    if isinstance(body.get("top_k"), (int, float)):
+        payload["top_k"] = body["top_k"]
 
     tools = anthropic_tools_to_chat_tools(body.get("tools"))
     if tools:
@@ -2513,6 +2519,8 @@ def responses_request_to_chat_completions(
         payload["temperature"] = body["temperature"]
     if isinstance(body.get("top_p"), (int, float)):
         payload["top_p"] = body["top_p"]
+    if body.get("response_format") is not None:
+        payload["response_format"] = body["response_format"]
     request_tools = body.get("tools")
     has_client_tool_search = bool(
         isinstance(request_tools, list)
